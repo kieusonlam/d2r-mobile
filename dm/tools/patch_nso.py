@@ -58,6 +58,23 @@ CUTS = {'db0507f36b84200ac05f75d76ed5026f': [
     (0x8524c4, '0808a2d2', '0800a4d2', '显存分配器初始化配置：mov x8,#0x10400000（260 MB）→ mov x8,#0x20000000（512 MB），随后 movk #0xa0,lsl48 与 str [sp,#0x238] 不变；'
      '原预算下内部分辨率 > 约 345 万像素时（2736x1260 过、2864x1240 崩）渲染目标放不下，main+0x174b018 返回空、main+0x17417a4 读空崩溃；'
      '只是显存预算，不进游戏逻辑：cvd5 逐拍对拍在 1600x900 与 2868x1320 两档均一致'),
+    # 换图后的资源作业在 0x1450294 读崩。编号 0xb20 对应第 5 页的 0x120 号槽，空页指针被加上 0x900 后解引用。
+    # 0x13282bc–0x13282c8 更新 +0x1b0 的页数并向 +0x1a0 的表写入新页。查找时先核页号，再检查表、页、槽与向量地址。
+    # 缺失时写入与原无效编号相同的零向量。成功和缺失都走原来的缓存编号更新（0x14502cc）和逐项输出（0x1450250）。
+    # After an area change, a resource job faulted at 0x1450294. ID 0xb20 addresses page 5, slot 0x120, and a null page was dereferenced at offset 0x900.
+    # 0x13282bc–0x13282c8 updates the page count at +0x1b0 and inserts the page into the table at +0x1a0. Check the page index, table, page, slot, and vector pointer.
+    # A missing entry uses the same zero vector as the original invalid ID. Both paths reuse the cached-ID update at 0x14502cc and the per-entry write at 0x1450250.
+    (0x145027c,
+     '11d140f9f0fd46d3105a7d92306a70f8ee2140920e0e0e8bd00140f91f0200f1ee038e9ace0140f9'
+     'ce010c8bce2540f9ce010d8bc00140bdd01100910092400dd1210091ce3100912082404dc091404d',
+     struct.pack('<20I',
+         0x53097df0, 0xb941b111, 0x6b11021f, 0x54000202,  # 页号 = ID >> 9，小于页数 | page = ID >> 9, page < count
+         0xf940d111, 0xb40001d1, 0xf8707a30, 0xb4000190,  # 表和页 | table and page
+         0x924021ee, 0xf86e7a0e, 0xb400012e,              # 槽 = page[ID & 0x1ff] | entry = page[ID & 0x1ff]
+         0x8b0c01ce, 0xf94025ce, 0xb40000ce,              # 该字段的向量数组 | vector array for this field
+         0x8b0d01ce, 0xfd4001c0, 0x910021ce, 0x4d4081c0,  # 按原偏移读 xyz | read xyz at the original offset
+         0x14000002, 0x6f00e400,                          # 读成功时跳过补零 | success skips the zero-vector fallback
+     ).hex(), '换图资源作业：缺失的索引条目按零向量输出，正常条目照常读取', '仅宿主'),
     (0x1979bc, 'e8a79f1a', 'e8d79f1a', '离线放行窗口：读存档设置键（0x1d53e80 处字串）的上次在线时刻，'
      '「当前时刻 − 上次在线 < 0x0009356907420000 ns（= 30 天）」置位 [x20+0x2c]；lt→gt'),
     (0x5b14dc, 'e8a79f1a', 'e8d79f1a', '调 0xddab50（缓冲区 [x10+0x138]+x25、剩余长度、回调 0x527d50、表 0x209cdb8、9 项）返回值 <1 置位，'
@@ -148,6 +165,26 @@ CUTS = {'db0507f36b84200ac05f75d76ed5026f': [
     # → svc #0x8a (player) / #0x8b (corpse): the host forwards the call as is; when the run is entered in town it instead picks the point by "waypoint cell 13 + a fixed safe distance", and the player, corpse and mercenary are placed in one go by the original game (the player is no longer moved by a level change on tick 2, and the corpse no longer stays at the original spawn point) (dm_townwp.c svc_join_spawn)
     (0x5d8040, 'a005fe97', '411100d4', '玩家进局取出生点调用点 bl 0x5596c0 → svc #0x8a：宿主原样代调，进局在城镇时出生点换成小站旁（hle.h SVC_HOST_JOIN_SPAWN）', '仅宿主'),
     (0x5d8400, 'b004fe97', '611100d4', '进局给尸体取落点调用点 bl 0x5596c0 → svc #0x8b：同上，尸体与人取同一个点（hle.h SVC_HOST_JOIN_CORPSE）', '仅宿主'),
+    # 远处房间（仅宿主，dm_world.c）：越肩 / 第一人称镜头开着时，镜头看得见的远处房间连同里面的怪由宿主加进服务端「谁看得见这间房」的客户端表。
+    # 客户端换房间（0x5db940 一带）加相邻房间 bl 0x633100(G, 房间, 客户端) → svc #0x91：我们已加过的房间不再加，交给游戏并叫醒怪；
+    # 同一函数改地图状态 bl 0x52daf0(数据版本, 旧, 新) → svc #0x92：记下客户端，换幕前按原版撤掉我们加的房间；
+    # 客户端离局改地图状态的两处 bl 0x52daf0 → svc #0x93：从我们加的房间表里摘掉客户端（不发包），客户端释放后不留野指针。四处宿主都原样代调
+    # Far rooms (host only, dm_world.c): with the over-the-shoulder / first-person camera on, the host adds far rooms the camera can see, monsters included,
+    # to the server's per-room list of clients that see the room. The client room change (around 0x5db940) adds neighbour rooms with
+    # bl 0x633100(G, room, client) -> svc #0x91: a room we already added is not added again, it is handed to the game and its monsters are woken;
+    # the same function updates the map status with bl 0x52daf0(data version, old, new) -> svc #0x92: records the client and, before an act change,
+    # removes our rooms the original way; the two bl 0x52daf0 when a client leaves the game -> svc #0x93: the client is taken off our rooms' lists
+    # (no packets), so no stale pointer is left once it is freed. The host forwards all four calls unchanged
+    (0x5dbaa0, '985d0194', '211200d4', '客户端换房间加相邻房间调用点 bl 0x633100 → svc #0x91：宿主原样代调；我们已加过的远处房间改为交给游戏、叫醒怪（hle.h SVC_HOST_WIDE_ADD）', '仅宿主'),
+    (0x5db9d4, '4748fd97', '411200d4', '客户端换房间改地图状态调用点 bl 0x52daf0 → svc #0x92：宿主原样代调；记下客户端，换幕前撤掉远处房间（hle.h SVC_HOST_WIDE_ROOM）', '仅宿主'),
+    (0x5db044, 'ab4afd97', '611200d4', '客户端离局改地图状态调用点 bl 0x52daf0 → svc #0x93：宿主原样代调；先从远处房间表里摘掉客户端（hle.h SVC_HOST_WIDE_LEAVE）', '仅宿主'),
+    (0x5db0a4, '934afd97', '611200d4', '同上，人物没有房间时的那一处 bl 0x52daf0 → svc #0x93（hle.h SVC_HOST_WIDE_LEAVE）', '仅宿主'),
+    # 远处房间的单位变化（仅宿主）：每拍给每个客户端发相邻房间里单位的变化 bl 0x632cd0(G, 房间, 客户端) → svc #0x94：宿主原样代调，再对我们持有的远处房间发一遍，
+    # 远处的怪被打、死掉、掉东西客户端也看得到（不然走近了还站着）
+    # Unit changes in far rooms (host only): the per-tick call that sends each client the unit changes in its neighbour rooms, bl 0x632cd0(G, room, client)
+    # -> svc #0x94: the host forwards it as is, then runs the same pass over the far rooms we hold, so far monsters being hit, dying or dropping items show
+    # up on the client (otherwise a dead one would still be standing when you get close)
+    (0x5db584, 'd35d0194', '811200d4', '每拍发相邻房间单位变化调用点 bl 0x632cd0 → svc #0x94：宿主原样代调后对远处房间再发一遍（hle.h SVC_HOST_WIDE_UPDATE）', '仅宿主'),
     (0x11f0914, '77100094', '811000d4', '段读取 0x11f07d0 逐块解码 bl 0x11f4af0(ctx, 块, 长度) → svc #0x84：同上（hle.h SVC_HOST_GRANNY_B）', '仅宿主'),
 ]}
 # ---- 已登记观测门：{NSO 构建号: [(偏移, 编号, 原指令字, 理由)]}。编号与宿主 hle.h 的 OBS_* 一致；
@@ -171,17 +208,56 @@ BUILD_ID = d[0x40:0x50].hex()
 # Build-time product rules: the old original-resource / comparison domain is unchanged by default; the touchscreen version is issued separately as a new version, and guest code is not written at runtime.
 RULESET = os.environ.get('DM_RULESET', 'native')
 assert RULESET in ('native', 'touch-run-v4'), f'未知规则域 {RULESET}'
-RULE_BUILD = 'db0507f36b84200ac05f75d76ed5026f'
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import port_addr
+RULE_BUILD = port_addr.RULE_BUILD   # 1.0.34.0 | the rule build
+# ---- 游戏版本适配：规则都按 1.0.34.0（RULE_BUILD）的地址登记；别的已适配版本用平移表（dm/host/dm_port_<版>.h，dm/tools/port_map.py 生成）换算 ----
+# 地址 A(旧) → 新；指令字 W(旧字, 旧地址)：b / bl / cbz / tbz / b.cond / ldr 字面量按新位置重算到换算后的目标（目标在补丁区的保持不变），
+# adrp / adr 核对新映像同一处是同类指令、同一寄存器后取它的字。换算不了的直接中止，不出包。每个改写点照旧逐字核原字节
+# ---- Game version support: rules are registered at 1.0.34.0 (RULE_BUILD) addresses; another supported build is translated through the table
+# (dm/host/dm_port_<ver>.h, generated by dm/tools/port_map.py). A(old) -> new; W(old word, old address): b / bl / cbz / tbz / b.cond / literal ldr are
+# re-encoded at the new place to the translated target (patch-area targets unchanged); adrp / adr take the new image's word after checking it is the same
+# kind and register. Anything untranslatable aborts; every rewrite site still checks its original bytes word by word
+PORTS, GAME_REV = port_addr.PORTS, port_addr.game_rev(BUILD_ID)
+_A = port_addr.translator(BUILD_ID)
+def A(a):
+    b = _A(a)
+    if b is None: sys.exit(f'【红】版本适配：1.0.34 的 main+{a:#x} 在 {PORTS[BUILD_ID][1]} 里没有对应（平移表没覆盖），不出这个包 | 1.0.34 main+{a:#x} has no counterpart in {PORTS[BUILD_ID][1]}')
+    return b
+def _pcrel(w, pc):
+    if (w >> 26) & 0x1f == 0x05: o = w & 0x3ffffff; o -= (o & 0x2000000) << 1; return pc + o * 4, 'b'
+    if w & 0xff000010 == 0x54000000 or w & 0x7e000000 == 0x34000000 or w & 0x3b000000 == 0x18000000:
+        o = (w >> 5) & 0x7ffff; o -= (o & 0x40000) << 1; return pc + o * 4, 'imm19'
+    if w & 0x7e000000 == 0x36000000: o = (w >> 5) & 0x3fff; o -= (o & 0x2000) << 1; return pc + o * 4, 'imm14'
+    if w & 0x1f000000 == 0x10000000: return None, 'adr'
+    return None, None
+def W(w, at):
+    if GAME_REV == 34: return w
+    t, kind = _pcrel(w, at); nat = A(at)
+    if kind is None: return w
+    if kind == 'adr':   # adrp / adr：新映像同一处须同类、同寄存器 | must be the same kind and register in the new image
+        nw = struct.unpack_from('<I', IMG, nat)[0]
+        if (nw & 0x9f00001f) != (w & 0x9f00001f): sys.exit(f'【红】版本适配：{at:#x} 的 adrp/adr 在新版 {nat:#x} 对不上（{w:08x} / {nw:08x}）')
+        return nw
+    nt = A(t); dd = (nt - nat) >> 2
+    if kind == 'b': return (w & 0xfc000000) | (dd & 0x3ffffff)
+    if kind == 'imm19': return (w & 0xff00001f) | ((dd & 0x7ffff) << 5)
+    return (w & 0xfff8001f) | ((dd & 0x3fff) << 5)
+def WB(hexs, at):   # 一串指令字节（小端十六进制）逐字换算 | translate a run of instruction bytes word by word
+    if GAME_REV == 34: return hexs
+    b = bytes.fromhex(hexs)
+    if at >= port_addr.OLD_TEXT_END or len(b) % 4 or at % 4: return hexs   # 数据里的剪口（字符串等）：只换地址，字节不动 | a cut in data (strings etc.): only the address moves
+    return b''.join(struct.pack('<I', W(struct.unpack_from('<I', b, i)[0], at + i)) for i in range(0, len(b), 4)).hex()
 RULE_RUN = RULESET == 'touch-run-v4' and NAME == 'main'
 if RULE_RUN:
     import hashlib
     # 改写规则按这一版程序的构建号登记、逐处核原字节：别的版本一条规则都对不上，做出来的包会停在联网验证。直说哪一版、要哪一版，不出这个包
     # The rewrite rules are registered by this build's build ID and check the original bytes at every site: no rule fits any other version, and a package made from it would stop at the online check. Say which version this is and which one is needed, and do not make the package
-    if BUILD_ID != RULE_BUILD:
-        sys.exit(f'这一版游戏程序（构建号 {BUILD_ID}）D2R Mobile 还没适配：现在只支持 1.0.34.0（构建号 {RULE_BUILD}）。'
-                 f' | This game program (build ID {BUILD_ID}) is not supported by D2R Mobile yet: only 1.0.34.0 (build ID {RULE_BUILD}) is.')
+    if not GAME_REV:
+        sys.exit(f'这一版游戏程序（构建号 {BUILD_ID}）D2R Mobile 还没适配：现在支持 1.0.34.0（构建号 {RULE_BUILD}）与 1.0.35.0（构建号 721f42ea94fe5f6f1af00ba3836032a8）。'
+                 f' | This game program (build ID {BUILD_ID}) is not supported by D2R Mobile yet: 1.0.34.0 (build ID {RULE_BUILD}) and 1.0.35.0 (721f42ea94fe5f6f1af00ba3836032a8) are.')
     RULE_ORIG_SHA = hashlib.sha256(IMG).hexdigest()
-cuts = list(CUTS.get(BUILD_ID, []))
+cuts = list(CUTS.get(RULE_BUILD if GAME_REV > 34 else BUILD_ID, []))   # 已适配的新版本沿用 1.0.34 的登记，应用前统一换算 | a supported newer build reuses the 1.0.34 entries, translated before applying
 # 触屏版规则域默认同时带宿主私有门；规则闸门可显式关闭，保留同一出包入口和规则域。
 # The touchscreen rule domain by default also carries the host-private gates; the rule gate check can turn them off explicitly, keeping the same packaging entry point and rule domain.
 PRIVATE_GATES = os.environ.get("DM_PRIVATE_GATES", "1") != "0"
@@ -260,7 +336,9 @@ if RULE_RUN and PRIVATE_GATES:
             target = 0x369900 if off == 0x369a90 else 0x6dce50
             new = 0x14000000 | (((target - off) >> 2) & 0x3ffffff)
         cuts.append((off, struct.pack('<I', old).hex(), struct.pack('<I', new).hex(), 'touch-run-v4：' + why))
-cuts = [c if len(c) == 5 else (*c, '全') for c in cuts]          # 第 5 项作用域：全 | 仅宿主（仅宿主 = 真值模拟器不应用） | 5th item is the scope: 全 (all) | 仅宿主 (host only) (仅宿主 = not applied by the ground-truth emulator)
+cuts = [c if len(c) == 5 else (*c, '全') for c in cuts]
+cuts = [(A(off), WB(ob, off), WB(nb, off), why, scope) for off, ob, nb, why, scope in cuts]   # 版本适配：换到当前版本的地址与指令字 | version support: to this build's addresses and words
+# ↑ 第 5 项作用域：全 | 仅宿主（仅宿主 = 真值模拟器不应用） | 5th item is the scope: 全 (all) | 仅宿主 (host only) (仅宿主 = not applied by the ground-truth emulator)
 for off, ob, nb, why, scope in cuts:
     ob, nb = bytes.fromhex(ob), bytes.fromhex(nb)
     assert len(ob) == len(nb) and IMG[off:off + len(ob)] == ob, f'剪口原字节不符 {off:#x}：{bytes(IMG[off:off + len(ob)]).hex()}'
@@ -759,7 +837,7 @@ for a in sorted(kinds):
 # 私有视觉分支；非OBS，0x85只读查询。只有本实验构建显式opt-in；原Qty/children和Update不变。
 # Private visual branch; not OBS, 0x85 is a read-only query. Only this experimental build explicitly opts in; the original Qty/children and Update are unchanged.
 if RULE_RUN and PRIVATE_GATES:
-    off, word = 0x3e443c, 0x3969c268
+    off, word = A(0x3e443c), W(0x3969c268, 0x3e443c)
     assert struct.unpack_from('<I', IMG, off)[0] == word
     assert off < TEXT_END and off not in kinds and not any(seg[0].address <= off < seg[-1].address + 4 for seg in windows)
     start = here()
@@ -770,8 +848,8 @@ if RULE_RUN and PRIVATE_GATES:
     # cbz w8, nonmatch；不改NZCV。match恢复寄存器后保children。
     # cbz w8, nonmatch; NZCV is not changed. On match, restore the registers and then preserve children.
     emit(0x34000068)
-    emit(LDP_POST(8, 31, 31, 16)); emit(B(here(), 0x3e4460))
-    emit(LDP_POST(8, 31, 31, 16)); emit(word); emit(B(here(), 0x3e4440))
+    emit(LDP_POST(8, 31, 31, 16)); emit(B(here(), A(0x3e4460)))
+    emit(LDP_POST(8, 31, 31, 16)); emit(word); emit(B(here(), A(0x3e4440)))
     gates.append((ret, 'svc', 0x85, off))
     put_branch(off, start); stat('private_skill_render')
     cuts.append((off, struct.pack('<I', word).hex(), struct.pack('<I', B(off,start)).hex(),
@@ -780,7 +858,7 @@ elif RULE_RUN:
     patch.extend(bytes(0x80))
     stat('private_gates_reserved')
 
-obs = list(OBS.get(BUILD_ID, []))
+obs = list(OBS.get(RULE_BUILD if GAME_REV > 34 else BUILD_ID, []))
 if RULE_RUN and PRIVATE_GATES:
     obs.append((0x43ecc8, 6, "b8686953", "private touch-run-v4 PRE-ldr; full800 host ABI"))
     obs.append((0x1237c60, 8, "d10143ff", "ui world anchor: camera world->screen entry (camera, point, out); host swaps x0 to a copy whose projection is shifted by the UI rect y (iPad UI kept 16:9 inside a taller screen), game camera untouched"))
@@ -800,12 +878,13 @@ if RULE_RUN and PRIVATE_GATES:
     obs.append((0x2f7664, 7, "6dbb23e9", "touch target rank: candidate compare entry (closure, unit, kind, s0=score); host raises Boss/elite score, native eligibility unchanged"))
     obs.append((0xb0d560, 21, "fc1a0fe8", "TooltipsPanel add-tooltip entry (panel, text, target position x2 / x3, style, text2): tooltips are immediate-mode (re-submitted by the hovered widget every frame and cleared after drawing, so the host cannot reach the record at its own time); on touch, in panel state, for an item the player just tapped, the host swaps the target position so the game lays the tooltip out beside the panel instead of over the item grid; everything else passes through unchanged"))
     obs.append((0x7ce800, 22, "d100c3ff", "server place-one-preset-unit entry (game, room, record), only called by the room-activation preset loop 0x7ce930 (8 sites): in a rift game at tier 90+ on a rift map, for a monster record that is not a superunique and not scenery / NPC, the host swaps x2 to a copy whose class is -1 so 0x6910d0 takes its own early return (tbnz w2, #31) and nothing is spawned; the real record is untouched; rift guardian / invader / superunique spawns call 0x7ce630 / 0x69b310 directly and never pass here"))
+obs = [(A(off), oid, f'{W(int(ow, 16), off):08x}', why) for off, oid, ow, why in obs]   # 版本适配 | version support
 for off, oid, ow, why in obs:
     w = struct.unpack_from('<I', IMG, off)[0]
     assert f'{w:08x}' == ow, f'观测门原指令不符 {off:#x}：{w:08x}'
     # 只许函数入口：dm_gate 只回写 x0–x8 / x30，宿主 C 代码可能改 x9–x17；入口处这些按 AAPCS64 不承载值（参数只在 x0–x7 / x8）
     # Function entries only: dm_gate writes back only x0–x8 / x30, and host C code may modify x9–x17; at entry these carry no values under AAPCS64 (arguments are only in x0–x7 / x8)
-    assert off in set(starts) or (oid == 6 and off == 0x43ecc8), f'private obs point not approved {off:#x}'
+    assert off in set(starts) or (oid == 6 and off == A(0x43ecc8)), f'private obs point not approved {off:#x}'
     assert off < TEXT_END and off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'观测门与改写点冲突 {off:#x}'
     put_branch(off, site_obs(off, oid, w)); stat('obs')
 
@@ -818,7 +897,7 @@ for off, oid, ow, why in obs:
 # In a rift run the host replaces w2 / w3 with (the rift's next map, 11) and makes x8≠0 → the gate block jumps straight to "change level by level id" 0x634000, same caller, exactly one level change; in all other cases the original instruction is executed and control returns to 0x7cc1e4.
 # The gate block is word-for-word isomorphic with the 0x85 branch gate (structck ⑪ checks it against the hle.h registry); like observation gates 15 / 16 it exists only in build outputs with host-private gates (touch)
 if RULE_RUN and PRIVATE_GATES:
-    off, word, tgt = 0x7cc1e0, 0xd10183ff, 0x634000
+    off, word, tgt = A(0x7cc1e0), W(0xd10183ff, 0x7cc1e0), A(0x634000)
     assert struct.unpack_from('<I', IMG, off)[0] == word and off in set(starts) and tgt in set(starts)
     assert off < TEXT_END and off not in kinds and not any(seg[0].address <= off < seg[-1].address + 4 for seg in windows)
     start = here()
@@ -850,7 +929,7 @@ if RULE_RUN and PRIVATE_GATES:
 # the gate block restores x8, executes the original instruction and returns to 0x6fa9d4; the jump target is set to the return point itself only to
 # satisfy the template (never reached). The gate block is word-for-word identical in structure to 0x85 / 0x89
 if RULE_RUN and PRIVATE_GATES:
-    off, word, tgt = 0x6fa9d0, 0x394412aa, 0x6fa9d4   # 函数中间的一条指令（同 0x85 那扇门），不要求是函数入口；原指令不依赖 pc | An instruction in the middle of a function (same as gate 0x85); it need not be a function entry; the original instruction does not depend on pc
+    off, word, tgt = A(0x6fa9d0), W(0x394412aa, 0x6fa9d0), A(0x6fa9d4)   # 函数中间的一条指令（同 0x85 那扇门），不要求是函数入口；原指令不依赖 pc | An instruction in the middle of a function (same as gate 0x85); it need not be a function entry; the original instruction does not depend on pc
     assert struct.unpack_from('<I', IMG, off)[0] == word
     assert off < TEXT_END and off not in kinds and not any(seg[0].address <= off < seg[-1].address + 4 for seg in windows)
     start = here()
@@ -874,7 +953,7 @@ if RULE_RUN and PRIVATE_GATES:
 # The gate is hooked after the "is it a helm" call returns and before cbnz w0: when "the owner is the player's mercenary + highest rift level cleared ≥ 10 + the item is a belt / boots / gloves / ring / amulet", the host changes w0 to 1,
 # taking the same pass path as the helm (the generic checks that follow, such as the body location cell and whether the location is empty, run as usual). The host always sets x8 = 0; the gate block is word-for-word isomorphic with 0x85 / 0x89 / 0x8c
 if RULE_RUN and PRIVATE_GATES:
-    off, word, tgt = 0x64a34c, 0x2a1903e9, 0x64a350   # 原指令不依赖 pc | The original instruction does not depend on pc
+    off, word, tgt = A(0x64a34c), W(0x2a1903e9, 0x64a34c), A(0x64a350)   # 原指令不依赖 pc | The original instruction does not depend on pc
     assert struct.unpack_from('<I', IMG, off)[0] == word
     assert off < TEXT_END and off not in kinds and not any(seg[0].address <= off < seg[-1].address + 4 for seg in windows)
     start = here()
@@ -900,7 +979,7 @@ if RULE_RUN and PRIVATE_GATES:
 # The gate is hooked after "mov w1, #0x25" and before the bl of this type check: when "highest rift level cleared ≥ 10 + the item is a belt / boots / gloves / ring / amulet", the host replaces w1 with the item's own type number,
 # so the type check passes naturally and takes the same return-1 path as the helm. The host always sets x8 = 0; the gate block is word-for-word isomorphic with 0x8d
 if RULE_RUN and PRIVATE_GATES:
-    off, word, tgt = 0x3beb58, 0xaa1303e0, 0x3beb5c   # 原指令不依赖 pc | The original instruction does not depend on pc
+    off, word, tgt = A(0x3beb58), W(0xaa1303e0, 0x3beb58), A(0x3beb5c)   # 原指令不依赖 pc | The original instruction does not depend on pc
     assert struct.unpack_from('<I', IMG, off)[0] == word
     assert off < TEXT_END and off not in kinds and not any(seg[0].address <= off < seg[-1].address + 4 for seg in windows)
     start = here()
@@ -937,7 +1016,8 @@ PARAMS = {'db0507f36b84200ac05f75d76ed5026f': [
     (0xb152bc, '52838e48', 0xb152c0, '72a800e8', 8, 'KASPECT', '新画面模式视口：边距 = (屏宽 − 屏高 × 上限) / 2，经 0x85bc90 设居中视口'),
     (0x23e888, '52838e48', 0x23e88c, '72a800e8', 8, 'KASPECT', '新画面模式坐标钳制（0x23e760）：x 夹进 [边距, 边距 + 屏高 × 上限]，宽屏两侧的指针 / 触摸不再被夹回中间'),
 ]}
-params = PARAMS.get(BUILD_ID, [])
+params = PARAMS.get(RULE_BUILD if GAME_REV > 34 else BUILD_ID, [])
+params = [(A(oa), f'{W(int(wa, 16), oa):08x}', A(ob_), f'{W(int(wb, 16), ob_):08x}', r, key, why) for oa, wa, ob_, wb, r, key, why in params]   # 版本适配 | version support
 for oa, wa, ob_, wb, r, key, why in params:
     for o, w0 in ((oa, wa), (ob_, wb)):
         w = struct.unpack_from('<I', IMG, o)[0]
@@ -958,6 +1038,7 @@ for oa, wa, ob_, wb, r, key, why in params:
 rule_blocks = []
 if RULE_RUN:
     def run_branch(off, old, body, why):
+        old = W(old, off); off = A(off)   # 版本适配：登记按 1.0.34 | version support: entries are at 1.0.34 addresses
         assert struct.unpack_from('<I', IMG, off)[0] == old, f'Run跳板原字不符 {off:#x}'
         start = here()
         for word in body(start): emit(word)
@@ -969,19 +1050,19 @@ if RULE_RUN:
         delta = target-at; assert delta%4==0 and -(1<<20)<=delta<(1<<20)
         return (0x35000000 if nonzero else 0x34000000) | (((delta>>2)&0x7ffff)<<5) | r
     run_branch(0x6c6648, 0x34000060, lambda a: [
-        0xb9400268, cbz(a+4,a+12,8,True), B(a+8,0x6c664c),
-        cbz(a+12,a+20,0), B(a+16,0x6c664c), B(a+20,0x6c6654)],
+        0xb9400268, cbz(a+4,a+12,8,True), B(a+8,A(0x6c664c)),
+        cbz(a+12,a+20,0), B(a+16,A(0x6c664c)), B(a+20,A(0x6c6654))],
         'touch-run-v4：Run选择仅player0忽略精力门，非player按原stat返回；w8后继覆盖')
     run_branch(0x6c6290, 0x710006df, lambda a: [
-        0xb9400268, cbz(a+4,a+12,8,True), B(a+8,0x6c62ec), 0x710006df, B(a+16,0x6c6294)],
+        0xb9400268, cbz(a+4,a+12,8,True), B(a+8,A(0x6c62ec)), 0x710006df, B(a+16,A(0x6c6294))],
         'touch-run-v4：原合法Run成本段仅player0跳stat10扣除/耗尽降走；非player保持原cmp')
 
 
     # client4abc60原mode3/当前受控unit门之后；实际GetStat已返回，保W0，只type0取消STA自动Stop。
     # After the original mode3 / currently controlled unit gate at client4abc60; the actual GetStat has already returned, W0 is preserved, and only for type0 is the STA auto Stop cancelled.
     run_branch(0x4ac368, 0x35000460, lambda a: [
-        0xb9400268, cbz(a+4,a+12,8), B(a+8,a+16), B(a+12,0x4ac3f4),
-        cbz(a+16,a+24,0), B(a+20,0x4ac3f4), B(a+24,0x4ac36c)],
+        0xb9400268, cbz(a+4,a+12,8), B(a+8,a+16), B(a+12,A(0x4ac3f4)),
+        cbz(a+16,a+24,0), B(a+20,A(0x4ac3f4)), B(a+24,A(0x4ac36c))],
         'touch-run-v4：client当前受控Run3仅player0跳STA零值自动Stop；原getter值与真实松杆保留，非player保原门')
 
 
@@ -989,8 +1070,44 @@ if RULE_RUN:
     # After the original unit null/type5 gate, with w8 still the original unitType; only player request 2 is normalized, and the other original action dispatch / eligibility checks run in full.
     run_branch(0x6c6580, 0x51000849, lambda a: [
         cbz(a,a+16,8,True), 0x51000849, cbz(a+8,a+16,9,True),
-        0x52800062, 0x51000849, B(a+20,0x6c6584)],
+        0x52800062, 0x51000849, B(a+20,A(0x6c6584))],
         'touch-run-v4：原通用合法移动仅player0请求Walk2规范为Run3，非player与其它请求保原，w8/原资格不改')
+
+# effect.age_pCtxI 从 ParticleContextI +0x18 取 float 数组，+0x20 是元素数，+0x24 是容量（见 0x12d3440–0x12d34cc）。
+# 换图后多个线程在 0x144f43c 用浮点形态的值（如 0x3eb2580f）当索引。两条读取路径都核对元素数，缺失时写年龄 0。
+# effect.age_pCtxI reads floats at ParticleContextI +0x18. +0x20 is the element count and +0x24 is the capacity (see 0x12d3440–0x12d34cc).
+# After an area change, several threads used float-shaped values such as 0x3eb2580f as indices at 0x144f43c. Bound both reads and output age zero for a missing entry.
+if GAME_REV:
+    def effect_age_cut(off, old, new, why):
+        old = W(old, off); off = A(off)   # 版本适配 | version support
+        assert struct.unpack_from('<I', IMG, off)[0] == old, f'effect.age 剪口原字节不符 {off:#x}'
+        struct.pack_into('<I', IMG, off, new)
+        cuts.append((off, struct.pack('<I', old).hex(), struct.pack('<I', new).hex(), why, '仅宿主'))
+
+    # 逐项路径：每个索引独立核对，原写回与循环继续推进。 | Per-lane path: check each index and reuse the original store and loop.
+    start = here()
+    emit(0x6b11021f)  # cmp w16, w17
+    emit(0x54000082)  # b.hs missing
+    emit(0xb400006c)  # cbz x12, missing
+    emit(0xbc707981)  # ldr s1, [x12, x16, lsl #2]
+    emit(B(here(), A(0x144f440)))
+    emit(0x1e2703e1)  # missing: fmov s1, wzr
+    emit(B(here(), A(0x144f448)))
+    effect_age_cut(0x144f418, 0xf9400dac, LDP(12, 17, 13, 0x18), 'effect.age 逐项读取：同时加载元素数')
+    effect_age_cut(0x144f43c, 0xbc707981, B(A(0x144f43c), start), 'effect.age 逐项读取：越界或缺失输出 0')
+
+    # 常量路径：失效时用原来的填充循环写零。 | Constant path: use the original fill loop to write zero for an invalid index.
+    start = here()
+    emit(0x6b09021f)  # cmp w16, w9
+    emit(0x54000082)  # b.hs missing
+    emit(0xb4000071)  # cbz x17, missing
+    emit(0xbc707a20)  # ldr s0, [x17, x16, lsl #2]
+    emit(B(here(), A(0x144f2fc)))
+    emit(0x1e2703e0)  # missing: fmov s0, wzr
+    emit(ADDR(9, 8, 15))  # x9 = 输出末尾 | end of output
+    emit(B(here(), A(0x144f4f0)))
+    effect_age_cut(0x144f2dc, 0xf9400d11, LDP(17, 9, 8, 0x18), 'effect.age 常量读取：同时加载元素数')
+    effect_age_cut(0x144f2f8, 0xbc707a20, B(A(0x144f2f8), start), 'effect.age 常量读取：越界或缺失填零')
 
 os.makedirs(outdir, exist_ok=True)
 P = lambda ext: os.path.join(outdir, f'{NAME}.{ext}')
@@ -1000,7 +1117,7 @@ with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:
     f.write(hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest() + '  patch_nso.py\n')
 if PRIVATE_AIM:
     with open(P('aim.tsv'), 'w') as f:
-        f.write('# RULESET\tskill-aim-v1-private\n# ORIGINAL_CALL\t0x2faf04\t97fee7fd\n# ORIGINAL_CALLEE\t0x2b4ef8\n# SKILL_CALLER\t0x2b5b80\n# SVC\t0x86\n# INPUT\tactual GetNpad sampled right; move axis unchanged\n')
+        f.write(f'# RULESET\tskill-aim-v1-private\n# ORIGINAL_CALL\t{A(0x2faf04):#x}\t{W(0x97fee7fd, 0x2faf04):08x}\n# ORIGINAL_CALLEE\t{A(0x2b4ef8):#x}\n# SKILL_CALLER\t{A(0x2b5b80):#x}\n# SVC\t0x86\n# INPUT\tactual GetNpad sampled right; move axis unchanged\n')
         f.write('# IMAGE_SHA256\t'+hashlib.sha256(open(P('patched.bin'),'rb').read()).hexdigest()+'\n')
 if RULE_RUN:
     with open(P('rules.tsv'), 'w') as f:
@@ -1010,6 +1127,11 @@ elif os.path.exists(P('rules.tsv')):
     os.unlink(P('rules.tsv'))  # 重出native时清本模块旧规则登记，不让旧manifest混入原资源域 | When rebuilding native, clear this module's old rule registration so the old manifest does not leak into the original-resource domain
 with open(P('fixups.tsv'), 'w') as f:
     f.write(f'# TARGET\t{ {"apple": 0, "android": 1, "ohos": 2}[TARGET]:#x}\n')   # 0 = 苹果，1 = 安卓，2 = 鸿蒙；装载器核对与自己相符 | 0 = Apple, 1 = Android, 2 = HarmonyOS; the loader checks it matches itself
+    # 游戏版本：宿主按它换算写死的地址（dm/host/dm_port.h）。只有 1.0.35 起才写：1.0.34 的产物与之前逐字节相同，宿主读不到就按 34；
+    # 不认识这个键的旧宿主（2.3.6 及以前的壳 / APK）读到就拒收，不会拿 1.0.34 的地址去跑 1.0.35
+    # | game version: the host translates its fixed addresses by it. Written only from 1.0.35 on: 1.0.34 output stays byte-identical and the host
+    # | defaults to 34; older hosts (2.3.6 and earlier shells / APKs) do not know the key and refuse the output instead of running 1.0.35 with 1.0.34 addresses
+    if NAME == 'main' and GAME_REV != 34: f.write(f'# GAME_REV\t{GAME_REV:#x}\n')
     f.write(f'# PATCH_OFF\t{PATCH_OFF:#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
 with open(P('gates.tsv'), 'w') as f:
